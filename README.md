@@ -38,7 +38,7 @@ When result equals failed, create the manual task.
 ## Endpoints
 
 - /remove-cpe (GET/POST) — Delete a CPE. Optionally delete empty site. Params: mac, ip, delete_site=true
-- /reboot-cpe (GET/POST) — Reboot a CPE (refuses if unreachable). Params: mac, ip
+- /reboot-cpe (GET/POST) — Reboot a CPE (refuses if unreachable). MAC must be unique. Confirms with IP, then a strict name, then the UISP site address, so a stale IP does not block cancel. Params: mac (required), ip (optional), name (optional), address (optional), dry_run (optional)
 - /cancel-cpe (GET/POST) — For cancellations. Deletes the matched CPE and, if the site is then empty, the site. Does not check whether the CPE is offline and does not reboot (Vision owns reboot and manual kick-on-fail first). Name fallback if IP fails. Params: mac, name (recommended), ip (optional)
 - /rename-cpe (GET/POST) — Rename a CPE in UISP and push a sanitized hostname to the radio (airMAX/airOS only for now). Strict MAC + IP match. Params: mac, ip, name, location (optional; blank = none), dry_run (optional), push_hostname (optional, default true)
 - /outage-check (GET/POST) — Check if device is offline or in an outage. Params: mac, ip
@@ -49,10 +49,12 @@ When result equals failed, create the manual task.
 ### Common parameters
 
 - mac — Device MAC address
-- ip — Management IP (required for most; optional for /cancel-cpe)
+- ip — Management IP (required for most; optional for /cancel-cpe and /reboot-cpe)
 - secret — Shared webhook secret
 - workflow_id — (optional) Vision Workflow Process ID
-- name — (for /cancel-cpe) Customer or location name for partial match fallback
+- name — Customer name. /cancel-cpe uses a partial match. /reboot-cpe uses a stricter match (see below).
+- address — (for /reboot-cpe) Service address compared to the UISP site address
+- dry_run — optional. For /reboot-cpe, `1`, `true`, or `yes` runs the checks and does not reboot. /rename-cpe treats those the same way (and also `on`) and does not write.
 
 ### Example calls
 
@@ -62,11 +64,48 @@ https://vision-test-yz19.onrender.com/cancel-cpe?mac=24:5A:4C:0E:1C:18&name=Scot
 Remove CPE:
 https://vision-test-yz19.onrender.com/remove-cpe?mac=70:A7:41:44:AC:10&ip=172.20.170.196&secret=YOUR_SECRET&workflow_id=WF-123
 
-Reboot:
-https://vision-test-yz19.onrender.com/reboot-cpe?mac=70:A7:41:44:AC:10&ip=172.20.170.196&secret=YOUR_SECRET&workflow_id=WF-123
+Reboot (cancel flow — send mac, ip, name, and address; IP may already have been released):
+https://vision-test-yz19.onrender.com/reboot-cpe?mac=70:A7:41:44:AC:10&ip=172.20.170.196&name=Mike%20Roberts&address=123%20N%20Main%20St&dry_run=true&secret=YOUR_SECRET&workflow_id=WF-123
 
 Device status:
 https://vision-test-yz19.onrender.com/device-status?mac=70:A7:41:44:AC:10&ip=172.20.170.196&secret=YOUR_SECRET&workflow_id=WF-123
+
+## /reboot-cpe details
+
+Reboots the matched CPE. The offline check is unchanged: UISP status `disconnected`, `offline`, `inactive`, `unreachable`, `down`, or blank returns 409 and does not reboot. `dry_run` runs that check too and does not POST the reboot.
+
+Vision's cancel flow should send `mac`, `ip`, `name`, and `address` every time. Vision often changes or releases the CPE IP before this call, so IP alone is no longer required.
+
+1. Requires `mac`. `ip`, `name`, and `address` are optional. GET query params and POST JSON use the same secret check.
+2. MAC must match exactly one UISP device, otherwise 409 (`MAC did not uniquely identify a device`). An infrastructure device (AP, backhaul, gateway, and the other `is_infra` roles) is refused with 403.
+3. Match order, first hit wins:
+   - `mac+ip` when `ip` is present and is one of the device's management IPs.
+   - `mac+name` when `name` matches `identification.name`. This is stricter than /cancel-cpe. Both sides are lowercased to letters and digits. They match if those strings are equal, or if one contains the other and the shorter is at least 6 characters, or if the sets of letter-words (2+ letters) are equal in any order (`Roberts Mike` matches `Mike Roberts`). There is no 4-character substring window. `Mike` does not match `Mike Roberts`.
+   - `mac+address` when `address` matches the UISP site address (below).
+4. If none of those match, the response is 409 `MAC matched but IP, name, and address did not match` and the reboot is not sent.
+5. `dry_run` of `1`, `true`, or `yes` returns success with `would_reboot` true, `device_id`, the device `name`, `site_address` (null when UISP has none), `match_method`, and `status`. It does not POST `/devices/{id}/reboot`.
+6. Otherwise POST `/devices/{id}/reboot`. Success includes `match_method` (also written on the success log line as `match_method=...`) and `site_address` (null when UISP has none).
+
+### Site address fields
+
+The address is read from the device payload first. On `identification.site`, then on a top-level `site` object if the device has one, the first non-blank string wins:
+
+- `address`, `streetAddress`, `street_address`, `fullAddress`, `full_address`, `serviceAddress`, `service_address`
+- the same keys on `description` (`description.address` is first)
+- the same keys on `description.location`
+- the same keys on `location`
+- the same keys on nested `identification`
+
+When the device payload has no address string, the service GETs `{UISP_BASE}/sites/{identification.site.id}` and reads:
+
+1. `description.address` (UISP `SiteDescription.address`)
+2. the other address-like keys listed above, if `description.address` is missing or blank
+
+These are not addresses and are never used: `description.note`, `description.contact`, `description.ipAddresses`, `description.location.latitude`, `description.location.longitude`, and the site name. If the site GET fails, the body is not an object, or no address field is set, the address check simply does not match. A failed lookup does not fail a reboot that already matched by IP or name; `site_address` is null in that case.
+
+### Address comparison
+
+Both strings are lowercased, punctuation is stripped, and these whole words are expanded: st/street, ave/avenue, rd/road, dr/drive, ln/lane, n/north, s/south, e/east, w/west, hwy/highway. The house number is the first all-digit token and must be equal as text (`123` does not match `456` or `0123`). Street-name tokens run through the first street suffix (and a route number immediately after it, such as `County Road 12`) and must be equal as a set. A house number with only a direction and a suffix (`123 N St`) does not match. City, state, unit, and ZIP after the suffix are compared only when both sides have them, so `123 N. Main St.` matches a UISP address of `123 North Main Street, Springfield, WI 62701`. When both sides include that trailing text, it must be the same (`Springfield` does not match `Shelbyville`).
 
 ## /cancel-cpe details
 
@@ -103,7 +142,8 @@ On failure after the UISP rename succeeded (for example the radio push failed), 
 
 - MAC must uniquely match one device
 - Infrastructure devices (AP, backhaul, gateway, etc.) are refused
-- /remove-cpe and /reboot-cpe still require matching management IP
+- /remove-cpe still requires a matching management IP
+- /reboot-cpe reboots only when MAC plus IP, strict name, or site address confirms the same CPE
 - Fresh re-fetch before destructive actions on remove
 
 ## Environment variables (Render)
