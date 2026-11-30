@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
 # UISP Service
-# Last updated: 2026-11-11
-# Changes: /rename-cpe keeps going when UISP saves the alias but returns an error
-#          (422 "Failed to update wireless device hostname by alias."), then pushes
-#          a sanitized airOS hostname. The UISP alias is stored exactly as sent.
-#          /cancel-cpe is delete-only. It does not check reachability and does not reboot.
-#          Vision owns reboot and manual kick-on-fail before calling cancel.
-#          find_device_cancel identity rules and empty-site delete are unchanged.
+# Last updated: 2026-11-30
+# Changes: /reboot-cpe confirms the CPE by MAC plus IP, a strict name, or the UISP
+#          site address. A stale management IP (Vision releases it on cancel before
+#          reboot) no longer blocks the reboot. MAC must still match exactly one
+#          device, infrastructure devices are still refused, and the offline check
+#          is unchanged. dry_run does not POST the reboot.
+#          /rename-cpe and /cancel-cpe behavior is unchanged.
 import os, re, ipaddress, logging, time
 from typing import Any, List
 import requests
@@ -124,6 +124,237 @@ def find_device_cancel(mac: str, ip: str, name: str) -> tuple:
                         return device, "mac+name"
     raise HTTPException(409, "MAC matched but neither IP nor name matched")
 
+# Whole-token only. Punctuation is split off first so "St." and "N." match.
+# "street" is not expanded again.
+_ADDRESS_ABBREV = {
+    "st": "street",
+    "ave": "avenue",
+    "rd": "road",
+    "dr": "drive",
+    "ln": "lane",
+    "n": "north",
+    "s": "south",
+    "e": "east",
+    "w": "west",
+    "hwy": "highway",
+}
+_STREET_SUFFIXES = {"street", "avenue", "road", "drive", "lane", "highway"}
+_DIRECTIONS = {"north", "south", "east", "west"}
+# Address-like keys, most specific first. description.address is the UISP
+# SiteDescription field. note, contact, ipAddresses, and lat/long are not addresses.
+_ADDRESS_FIELD_KEYS = (
+    "address",
+    "streetAddress",
+    "street_address",
+    "fullAddress",
+    "full_address",
+    "serviceAddress",
+    "service_address",
+)
+
+def _alnum(value: Any) -> str:
+    return re.sub(r"[^a-z0-9]", "", str(value or "").lower())
+
+def _name_tokens(value: Any) -> set:
+    """Letter-words of length 2 or more. Order is ignored by the caller."""
+    return set(re.findall(r"[a-z]{2,}", str(value or "").lower()))
+
+def reboot_names_match(input_name: Any, device_name: Any) -> bool:
+    """Stricter than find_device_cancel. No 4-character substring window.
+
+    Accept when the lowercase-alphanumeric forms are equal, or one contains the
+    other and the shorter is at least 6 characters, or the sets of letter-words
+    (2+ letters) are equal in any order ("Roberts Mike" vs "Mike Roberts").
+    """
+    left = _alnum(input_name)
+    right = _alnum(device_name)
+    if not left or not right:
+        return False
+    if left == right:
+        return True
+    shorter = left if len(left) <= len(right) else right
+    if len(shorter) >= 6 and (left in right or right in left):
+        return True
+    left_tokens = _name_tokens(input_name)
+    right_tokens = _name_tokens(device_name)
+    return bool(left_tokens) and left_tokens == right_tokens
+
+def _address_string(value: Any) -> str:
+    if isinstance(value, str) and value.strip():
+        return value.strip()
+    return ""
+
+def _first_address_key(obj: Any) -> str:
+    if not isinstance(obj, dict):
+        return ""
+    for key in _ADDRESS_FIELD_KEYS:
+        found = _address_string(obj.get(key))
+        if found:
+            return found
+    return ""
+
+def address_from_site_obj(site: Any) -> str:
+    """First non-blank address-like field on a site object.
+
+    Order: the object's own address keys, then description (address first),
+    then description.location, then location, then nested identification.
+    """
+    if not isinstance(site, dict):
+        return ""
+    found = _first_address_key(site)
+    if found:
+        return found
+    description = site.get("description")
+    found = _first_address_key(description)
+    if found:
+        return found
+    if isinstance(description, dict):
+        found = _first_address_key(description.get("location"))
+        if found:
+            return found
+    found = _first_address_key(site.get("location"))
+    if found:
+        return found
+    return _first_address_key(site.get("identification"))
+
+def address_from_fetched_site(site: Any) -> str:
+    """GET /sites/{id}: description.address, then the other address-like fields."""
+    if not isinstance(site, dict):
+        return ""
+    description = site.get("description")
+    if isinstance(description, dict):
+        primary = _address_string(description.get("address"))
+        if primary:
+            return primary
+    return address_from_site_obj(site)
+
+def fetch_site(site_id: str) -> dict:
+    """GET {UISP_BASE}/sites/{site_id}. Failures become an empty payload."""
+    if not site_id:
+        return {}
+    url = f"{UISP_BASE}/sites/{site_id}"
+    try:
+        resp = requests.get(url, headers=HEADERS, timeout=45)
+    except Exception as exc:
+        log.info("site lookup failed site_id=%s error=%s", site_id, exc)
+        return {}
+    if resp.status_code != 200:
+        log.info("site lookup failed site_id=%s status=%s", site_id, resp.status_code)
+        return {}
+    try:
+        body = resp.json()
+    except Exception as exc:
+        log.info("site lookup failed site_id=%s error=%s", site_id, exc)
+        return {}
+    return body if isinstance(body, dict) else {}
+
+def resolve_site_address(device: dict) -> str:
+    """Site street address from the device payload, else GET /sites/{id}.
+
+    Device fields checked first: identification.site, then a top-level site
+    object. When those have no address string, GET {UISP_BASE}/sites/{site_id}
+    and read description.address, then the other address-like fields.
+    """
+    ident = safe_ident(device)
+    site = ident.get("site") if isinstance(ident.get("site"), dict) else None
+    found = address_from_site_obj(site)
+    if found:
+        return found
+    top = device.get("site")
+    if isinstance(top, dict) and top is not site:
+        found = address_from_site_obj(top)
+        if found:
+            return found
+    site_id = str(site.get("id") or "") if site else ""
+    if not site_id:
+        return ""
+    return address_from_fetched_site(fetch_site(site_id))
+
+def _address_tokens(value: Any) -> list:
+    text = re.sub(r"[^a-z0-9]+", " ", str(value or "").lower())
+    return [_ADDRESS_ABBREV.get(tok, tok) for tok in text.split()]
+
+def parse_address(value: Any) -> tuple:
+    """Return (house_number, street_tokens, extra_tokens).
+
+    house_number is the first all-digit token, kept as a string so "123" does
+    not equal "0123". street_tokens run through the first street suffix and
+    include one route number sitting immediately after that suffix. Everything
+    after that (city, state, unit, zip) is extra_tokens.
+    """
+    house = ""
+    rest = []
+    for tok in _address_tokens(value):
+        if not house and re.fullmatch(r"\d+", tok):
+            house = tok
+            continue
+        rest.append(tok)
+    suffix_at = next((i for i, tok in enumerate(rest) if tok in _STREET_SUFFIXES), None)
+    if suffix_at is None:
+        return house, rest, []
+    street = rest[:suffix_at + 1]
+    tail = rest[suffix_at + 1:]
+    if tail and re.fullmatch(r"\d+", tail[0]):
+        street.append(tail.pop(0))
+    return house, street, tail
+
+def _street_is_specific(street: list) -> bool:
+    """Reject a house number plus only a direction and/or a bare suffix."""
+    for tok in street:
+        if tok in _DIRECTIONS or tok in _STREET_SUFFIXES:
+            continue
+        if re.fullmatch(r"\d+", tok):
+            return True
+        if re.search(r"[a-z]", tok) and len(tok) >= 2:
+            return True
+    return False
+
+def addresses_match(input_address: Any, site_address: Any) -> bool:
+    """House number exact, and street-name tokens equal after normalization.
+
+    Abbreviations (st/street, ave/avenue, rd/road, dr/drive, ln/lane, n/north,
+    s/south, e/east, w/west, hwy/highway) are expanded and punctuation is
+    removed. When both sides have tokens after the street suffix (city, state,
+    unit), those sets must be equal too. Tokens present on only one side are
+    ignored, so a zip or city stored only in UISP still matches the street.
+    """
+    house_l, street_l, extra_l = parse_address(input_address)
+    house_r, street_r, extra_r = parse_address(site_address)
+    if not house_l or house_l != house_r:
+        return False
+    if not street_l or set(street_l) != set(street_r):
+        return False
+    if not _street_is_specific(street_l):
+        return False
+    if extra_l and extra_r and set(extra_l) != set(extra_r):
+        return False
+    return True
+
+def reboot_dry_run(value: Any) -> bool:
+    return str(value if value is not None else "").strip().lower() in ("1", "true", "yes")
+
+def find_device_reboot(mac: str, ip: str, name: str, address: str) -> tuple:
+    """Return (device, match_method, site_address).
+
+    MAC must match exactly one device. Infrastructure is refused before any
+    fallback. Then MAC+IP, else strict MAC+name, else MAC+site address.
+    """
+    matches = [d for d in get_devices() if norm_mac(safe_ident(d).get("mac")) == mac]
+    if len(matches) != 1:
+        raise HTTPException(409, f"MAC did not uniquely identify a device (found {len(matches)})")
+    device = matches[0]
+    if is_infra(device):
+        raise HTTPException(403, "Potential infrastructure device — refused")
+    if ip and ip in device_ips(device):
+        return device, "mac+ip", resolve_site_address(device)
+    if name and reboot_names_match(name, safe_ident(device).get("name")):
+        return device, "mac+name", resolve_site_address(device)
+    if address:
+        site_address = resolve_site_address(device)
+        if site_address and addresses_match(address, site_address):
+            return device, "mac+address", site_address
+    raise HTTPException(409, "MAC matched but IP, name, and address did not match")
+
 def log_req(ep, wid, mac, ip, result, detail=""):
     log.info("workflow_id=%s endpoint=%s mac=%s ip=%s result=%s %s", wid or "-", ep, mac or "-", ip or "-", result, detail)
 
@@ -190,28 +421,47 @@ async def remove_cpe(request: Request, x_webhook_secret: str | None = Header(Non
 
 @app.api_route("/reboot-cpe", methods=["GET", "POST"])
 async def reboot_cpe(request: Request, x_webhook_secret: str | None = Header(None, alias="X-Webhook-Secret")):
+    """Reboot one CPE. MAC must be unique. Confirm with IP, strict name, or site address.
+
+    IP is optional. Vision's cancel flow releases the management IP before reboot,
+    so a missing or stale IP falls through to name and then to the UISP site
+    address. Nothing is rebooted unless one of those confirms the same device.
+    dry_run runs the same checks, including the offline check, and skips the POST.
+    """
     check_secret(request, x_webhook_secret)
     data = dict(request.query_params) if request.method == "GET" else await request.json()
-    wid, mac, ip = data.get("workflow_id") or "", norm_mac(data.get("mac")), norm_ip(data.get("ip"))
+    wid = data.get("workflow_id") or ""
+    mac = norm_mac(data.get("mac"))
+    ip = norm_ip(data.get("ip"))
+    name = str(data.get("name") or "").strip()
+    address = str(data.get("address") or "").strip()
+    dry_run = reboot_dry_run(data.get("dry_run"))
     if not re.fullmatch(r"[A-F0-9]{12}", mac):
         return fail("Invalid or missing MAC", 400, {"workflow_id": wid})
-    if not ip:
-        return fail("Invalid or missing IP", 400, {"workflow_id": wid})
     try:
-        dev = find_device_strict(mac, ip)
+        dev, method, site_address = find_device_reboot(mac, ip, name, address)
         did = str(safe_ident(dev).get("id") or "")
         status = str(dev.get("overview", {}).get("status") or dev.get("status") or "").lower()
         if status in ("disconnected", "offline", "inactive", "unreachable", "down", ""):
             return fail("UISP cannot currently communicate with this device. It may be offline or unreachable. Please check power and connectivity before retrying.", 409, {"workflow_id": wid})
+        body = {
+            "workflow_id": wid,
+            "device_id": did,
+            "mac": mac,
+            "ip": ip,
+            "name": safe_ident(dev).get("name"),
+            "site_address": site_address or None,
+            "match_method": method,
+            "status": status,
+        }
+        if dry_run:
+            log_req("/reboot-cpe", wid, mac, ip, "success", f"device_id={did} match_method={method} dry_run")
+            return ok({**body, "message": "Dry run — reboot not sent", "would_reboot": True})
         rr = requests.post(f"{UISP_BASE}/devices/{did}/reboot", headers=HEADERS, timeout=45)
         if rr.status_code not in (200, 202, 204):
             return fail(f"Reboot command failed: {rr.text}", rr.status_code, {"workflow_id": wid})
-        log_req("/reboot-cpe", wid, mac, ip, "success", f"device_id={did}")
-        return ok({
-            "message": "Reboot command sent",
-            "workflow_id": wid, "device_id": did, "mac": mac, "ip": ip,
-            "name": safe_ident(dev).get("name"), "status": status
-        })
+        log_req("/reboot-cpe", wid, mac, ip, "success", f"device_id={did} match_method={method}")
+        return ok({**body, "message": "Reboot command sent"})
     except HTTPException as e:
         log_req("/reboot-cpe", wid, mac, ip, "failed", str(e.detail))
         return fail(str(e.detail), e.status_code, {"workflow_id": wid})
