@@ -1,12 +1,10 @@
 #!/usr/bin/env python3
 # UISP Service
-# Last updated: 2026-11-30
-# Changes: /reboot-cpe confirms the CPE by MAC plus IP, a strict name, or the UISP
-#          site address. A stale management IP (Vision releases it on cancel before
-#          reboot) no longer blocks the reboot. MAC must still match exactly one
-#          device, infrastructure devices are still refused, and the offline check
-#          is unchanged. dry_run does not POST the reboot.
-#          /rename-cpe and /cancel-cpe behavior is unchanged.
+# Last updated: 2026-12-12
+# Changes: Action routes allow only ALLOWED_IPS (default 3.142.234.165).
+#          The check runs before the shared-secret check and before any UISP call.
+#          /health stays open. Secret handling, methods, paths, and response
+#          shapes are unchanged.
 import os, re, ipaddress, logging, time
 from typing import Any, List
 import requests
@@ -368,6 +366,160 @@ def fail(message: str, status=400, extra: dict = None):
     if extra:
         body.update(extra)
     return JSONResponse(body, status_code=status)
+
+# Vision's source address. Used only when ALLOWED_IPS is unset or blank.
+# Setting ALLOWED_IPS replaces this default; it does not add to it.
+DEFAULT_ALLOWED_IPS = "3.142.234.165"
+# Dedupes the invalid-entry warning. Holds the raw setting, which is never logged.
+_allowlist_warned_for = None
+
+
+def _ip_address(value: str | None):
+    """One IP address. Blank, a list, or anything with whitespace is rejected."""
+    if value is None:
+        return None
+    text = str(value).strip()
+    if not text or "," in text or any(ch.isspace() for ch in text):
+        return None
+    if text.startswith("[") and text.endswith("]"):
+        text = text[1:-1]
+    try:
+        parsed = ipaddress.ip_address(text)
+    except ValueError:
+        return None
+    mapped = getattr(parsed, "ipv4_mapped", None)
+    return mapped if mapped is not None else parsed
+
+
+# Addresses that are Render's proxy (or not a unique public client).
+# Not Python's is_private: this runtime also marks documentation ranges and
+# loopback private, and those are clients, not the proxy. Loopback is a local
+# caller. 10/8 is the peer this service sees on Render.
+_PROXY_NETWORKS = tuple(
+    ipaddress.ip_network(cidr)
+    for cidr in (
+        "10.0.0.0/8",
+        "172.16.0.0/12",
+        "192.168.0.0/16",
+        "100.64.0.0/10",
+        "169.254.0.0/16",
+        "0.0.0.0/32",
+        "fc00::/7",
+        "fe80::/10",
+        "::/128",
+    )
+)
+
+
+def _peer_is_proxy(ip) -> bool:
+    """True when the TCP peer is Render's proxy rather than the caller."""
+    return any(ip.version == network.version and ip in network for network in _PROXY_NETWORKS)
+
+
+def allowlist_networks():
+    """CIDR networks from ALLOWED_IPS, or the Vision default when that var is unset."""
+    global _allowlist_warned_for
+    raw = os.environ.get("ALLOWED_IPS")
+    using_default = raw is None or not str(raw).strip()
+    text = DEFAULT_ALLOWED_IPS if using_default else str(raw)
+    networks = []
+    invalid = 0
+    for part in text.split(","):
+        item = part.strip()
+        if not item:
+            continue
+        try:
+            networks.append(ipaddress.ip_network(item, strict=False))
+        except ValueError:
+            invalid += 1
+    if invalid and _allowlist_warned_for != text:
+        log.warning("ALLOWED_IPS ignored %s entry that was not an IP or CIDR", invalid)
+        _allowlist_warned_for = text
+    return networks
+
+
+def client_ip(request: Request):
+    """Address checked against the allowlist.
+
+    Render sends public traffic through Cloudflare, then its own proxy. The
+    app's TCP peer is that proxy (a private address). Cloudflare overwrites
+    CF-Connecting-IP with the address that connected to its edge, and Render
+    forwards the header. True-Client-IP is used only when CF-Connecting-IP is
+    absent. A present but unusable CF-Connecting-IP fails closed.
+
+    X-Forwarded-For is never read. Render does not strip a value the caller
+    sent; it appends. The leftmost entry is caller-controlled, and the
+    rightmost entry on Render is a Cloudflare address, not the caller.
+
+    When the TCP peer is not in those proxy ranges (a public address, a
+    documentation address, or loopback), that peer is the client. Forwarding
+    headers are ignored, so a direct caller cannot supply CF-Connecting-IP.
+    Do not run uvicorn with --proxy-headers: that rewrites the peer to the
+    rightmost X-Forwarded-For value.
+    """
+    peer = _ip_address(request.client.host) if request.client else None
+    if peer is not None and not _peer_is_proxy(peer):
+        return str(peer)
+    cf_values = request.headers.getlist("cf-connecting-ip")
+    if cf_values:
+        if len(cf_values) == 1:
+            found = _ip_address(cf_values[0])
+            if found is not None:
+                return str(found)
+        return None
+    true_values = request.headers.getlist("true-client-ip")
+    if len(true_values) == 1:
+        found = _ip_address(true_values[0])
+        if found is not None:
+            return str(found)
+    return None
+
+
+def ip_allowed(value) -> bool:
+    ip = _ip_address(value) if isinstance(value, str) else None
+    if ip is None:
+        return False
+    for network in allowlist_networks():
+        if ip.version == network.version and ip in network:
+            return True
+    return False
+
+
+def _is_open_path(path: str) -> bool:
+    # Exact path only. /health/ would redirect and keep the query string.
+    return path == "/health"
+
+
+def _log_path(path: str) -> str:
+    """Path only. A query string would contain the shared secret."""
+    text = str(path or "/").replace("\r", "").replace("\n", "")
+    return text.split("?", 1)[0] or "/"
+
+
+class IpAllowlistMiddleware:
+    """Reject action routes whose client is outside ALLOWED_IPS. /health stays open."""
+
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+        path = scope.get("path") or "/"
+        if _is_open_path(path):
+            await self.app(scope, receive, send)
+            return
+        # Headers and the TCP peer only. Do not read the body or the query string.
+        ip = client_ip(Request(scope))
+        if not ip_allowed(ip):
+            log.warning("denied client_ip=%s path=%s", ip or "-", _log_path(path))
+            await fail("Forbidden", 403)(scope, receive, send)
+            return
+        await self.app(scope, receive, send)
+
+
+app.add_middleware(IpAllowlistMiddleware)
 
 @app.api_route("/remove-cpe", methods=["GET", "POST"])
 async def remove_cpe(request: Request, x_webhook_secret: str | None = Header(None, alias="X-Webhook-Secret")):

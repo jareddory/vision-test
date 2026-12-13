@@ -1,7 +1,7 @@
 # UISP Automation Webhooks
 
 Internal webhooks that Fibersmith Vision workflows call to perform actions in UISP.
-All device endpoints require a shared secret.
+All device endpoints require a shared secret and a client IP in the allowlist.
 Every response includes a result field (success or failed) so Vision can trigger manual tasks on failure.
 
 Base URL: https://vision-test-yz19.onrender.com
@@ -9,6 +9,41 @@ Base URL: https://vision-test-yz19.onrender.com
 ## Authentication
 
 Pass the shared secret either as a query parameter (?secret=YOUR_SECRET) or header (X-Webhook-Secret: YOUR_SECRET).
+
+The IP allowlist does not change this. Vision can keep sending `?secret=`.
+
+## IP allowlist
+
+Action routes accept a request only when the client address is in `ALLOWED_IPS`. The check runs before the shared-secret check and before any UISP call. Any other address gets HTTP 403 and no UISP call:
+
+{
+  "result": "failed",
+  "success": false,
+  "message": "Forbidden"
+}
+
+The denial log line is `denied client_ip=<ip> path=<path>`. The path is the URL path only. The query string is not logged, because that is where Vision sends the secret.
+
+`/health` is not restricted. It stays open so a health check does not have to come from Vision, and it returns only `{"result":"success","status":"ok"}`.
+
+Every other route is restricted, including `/docs`. A new route is restricted too, unless it is `/health`.
+
+### Client IP
+
+This service is behind Cloudflare and then Render's proxy. The app's TCP peer is Render's proxy (a private 10.x address). Cloudflare sets `CF-Connecting-IP` to the address that connected to Cloudflare and overwrites a value the caller sent. Render forwards that header. Those headers are consulted only when the TCP peer is that proxy. `True-Client-IP` is used only when `CF-Connecting-IP` is missing. If the peer is a public or loopback address, that peer is the client and the headers are ignored.
+
+`X-Forwarded-For` is not used for the allowlist. Render keeps a value the caller sent and appends to it, so the leftmost address can be spoofed. On Render the rightmost address is a Cloudflare address, not the caller.
+
+### ALLOWED_IPS
+
+Comma-separated IPv4 or IPv6 addresses and CIDR ranges.
+
+- Unset or blank: `3.142.234.165` (Vision's source address). A deploy with no environment change locks action routes to Vision.
+- Set: replaces the default. It does not add to it. To allow another address and keep Vision, set the full list, including Vision:
+
+ALLOWED_IPS=3.142.234.165,203.0.113.10
+
+A single address may be written as `203.0.113.10` or `203.0.113.10/32`. A range is a CIDR, such as `203.0.113.0/24`. An entry that is not an IP or CIDR is ignored. If every entry is invalid, no address is allowed (the default is not restored).
 
 ## Consistent response format
 
@@ -44,7 +79,7 @@ When result equals failed, create the manual task.
 - /outage-check (GET/POST) — Check if device is offline or in an outage. Params: mac, ip
 - /device-status (GET/POST) — Detailed status. Params: mac, ip
 - /signal-history (GET/POST) — Signal statistics. Params: mac, ip, interval
-- /health (GET) — Health check (no auth)
+- /health (GET) — Health check. No auth, not IP-restricted, and no customer data.
 
 ### Common parameters
 
@@ -140,6 +175,7 @@ On failure after the UISP rename succeeded (for example the radio push failed), 
 
 ## Safety checks
 
+- Action routes reject a client IP that is not in ALLOWED_IPS before any UISP call
 - MAC must uniquely match one device
 - Infrastructure devices (AP, backhaul, gateway, etc.) are refused
 - /remove-cpe still requires a matching management IP
@@ -150,6 +186,7 @@ On failure after the UISP rename succeeded (for example the radio push failed), 
 
 - UISP_TOKEN (required) — UISP NMS API token
 - WEBHOOK_SECRET (required) — Shared secret Vision must send
+- ALLOWED_IPS (optional) — Comma-separated IPs and CIDRs allowed to call action routes. When unset or blank, defaults to 3.142.234.165. When set, replaces that default; include 3.142.234.165 in the list to keep Vision working. See IP allowlist above.
 - UISP_BASE_URL (optional) — Defaults to https://btwi.uisp.com/nms/api/v2.1
 - RENAME_LOCATION_SEPARATOR (optional) — Separator between name and location for /rename-cpe. Default " - " (placeholder until finalized)
 - RENAME_PUSH_HOSTNAME (optional) — true/false master switch for the /rename-cpe radio hostname push. Default true
